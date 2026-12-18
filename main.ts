@@ -1,12 +1,29 @@
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+// Fastest Nested JSON Flattener: nested plain objects flatten to dotted
+// column names, one CSV-like line per row, columns sorted by name.
+//
+// Column lookup uses a key-segment trie instead of building a dotted path
+// string for every leaf and probing a Map with it. Each trie node caches
+// the column index for the path ending at that node, so a leaf that has
+// been seen before costs one Map lookup per key segment and no string
+// concatenation at all. A node's full dotted path is assembled exactly
+// once, when the node is first created.
+//
+// Dotted-key collisions: {"a.b": 1} and {a: {b: 2}} name the same column
+// "a.b" but reach it through different trie nodes (one child of the root
+// keyed "a.b", the other a child of node "a" keyed "b"). A separate
+// nameIndex Map from full path to column index is consulted the first
+// time a node turns out to be a leaf, so both nodes end up sharing one
+// column index. After that first resolution the node caches the index
+// and nameIndex is never touched for that path again.
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const name = readdirSync(inDir)[0];
-const rows = JSON.parse(readFileSync(join(inDir, name), "utf8"));
+const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 
-// Quote exactly when a field holds a comma, quote, LF or CR.
+const inputName = readdirSync(inputDir)[0];
+const rows = JSON.parse(readFileSync(join(inputDir, inputName), "utf8"));
+
 const NEEDS_QUOTE = /[",\n\r]/;
 function quote(cell) {
   return NEEDS_QUOTE.test(cell)
@@ -14,89 +31,104 @@ function quote(cell) {
     : cell;
 }
 
-// Column name -> discovery index; each row keeps interleaved
-// [discoveryIndex, quotedCell, ...] so the final sorted order is
-// applied through one remap table instead of re-walking the objects.
-const colIndex = new Map();
 const colNames = [];
-const flatRows = new Array(rows.length);
+const nameIndex = new Map();
+const root = { children: new Map(), idx: -1, path: "" };
 
-function walk(obj, prefix, flat) {
+function walk(obj, node, flat) {
   for (const key in obj) {
+    let child = node.children.get(key);
+    if (child === undefined) {
+      child = {
+        children: new Map(),
+        idx: -1,
+        path: node.path === "" ? key : node.path + "." + key,
+      };
+      node.children.set(key, child);
+    }
     const value = obj[key];
-    const path = prefix === "" ? key : prefix + "." + key;
     if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-      walk(value, path, flat);
+      walk(value, child, flat);
     } else {
-      let idx = colIndex.get(path);
-      if (idx === undefined) {
-        idx = colNames.length;
-        colIndex.set(path, idx);
-        colNames.push(path);
+      if (child.idx < 0) {
+        let idx = nameIndex.get(child.path);
+        if (idx === undefined) {
+          idx = colNames.length;
+          nameIndex.set(child.path, idx);
+          colNames.push(child.path);
+        }
+        child.idx = idx;
       }
-      let cell;
-      if (value === null) cell = "";
-      else if (typeof value === "string") cell = quote(value);
-      else if (Array.isArray(value)) cell = quote(JSON.stringify(value));
-      // Numbers/booleans stay raw: the final join/concat stringifies
-      // them exactly as JSON.stringify would (no comma/quote/LF/CR
-      // can appear, so quoting is never needed), skipping an
-      // explicit String() conversion per leaf.
-      else cell = value;
-      flat.push(idx, cell);
+      // Arrays are leaf cells holding their JSON text; null is an empty
+      // cell; strings are quoted as needed; numbers and booleans stay
+      // as-is and stringify during the final join/concatenation.
+      flat.push(
+        child.idx,
+        value === null
+          ? ""
+          : Array.isArray(value)
+            ? quote(JSON.stringify(value))
+            : typeof value === "string"
+              ? quote(value)
+              : value,
+      );
     }
   }
 }
 
-for (let i = 0; i < rows.length; i++) {
+// Each row flattens to one interleaved [columnIndex, cell, ...] array.
+const flatRows = new Array(rows.length);
+for (let r = 0; r < rows.length; r++) {
   const flat = [];
-  walk(rows[i], "", flat);
-  flatRows[i] = flat;
+  walk(rows[r], root, flat);
+  flatRows[r] = flat;
 }
 
+const width = colNames.length;
 const sorted = colNames.slice().sort();
-const remap = new Int32Array(colNames.length);
-for (let pos = 0; pos < sorted.length; pos++) {
-  remap[colIndex.get(sorted[pos])] = pos;
+const remap = new Int32Array(width);
+for (let pos = 0; pos < width; pos++) {
+  remap[nameIndex.get(sorted[pos])] = pos;
 }
 
 const parts = new Array(rows.length + 1);
 parts[0] = sorted.map(quote).join(",");
-const width = sorted.length;
+
 const cells = new Array(width);
-for (let i = 0; i < rows.length; i++) {
-  const flat = flatRows[i];
+for (let r = 0; r < rows.length; r++) {
+  const flat = flatRows[r];
   if (flat.length * 2 < width) {
-    // Sparse row in a wide table: don't fill/join a width-long
-    // array of mostly empty strings. Sort the present cells by
-    // output position and emit comma runs for the gaps instead.
-    const pairs = new Array(flat.length / 2);
-    for (let j = 0, k = 0; j < flat.length; j += 2, k++) {
-      pairs[k] = [remap[flat[j]], flat[j + 1]];
+    // Sparse row: sort the present cells by output position and stitch
+    // the line together with runs of commas for the gaps, rather than
+    // materialising a full-width array of empty strings.
+    const pairs = [];
+    for (let i = 0; i < flat.length; i += 2) {
+      pairs.push([remap[flat[i]], flat[i + 1]]);
     }
     pairs.sort((a, b) => a[0] - b[0]);
     let line = "";
     let prev = -1;
-    for (let k = 0; k < pairs.length; k++) {
-      const pos = pairs[k][0];
-      line += ",".repeat(pos - prev - 1) + (prev >= 0 ? "," : "") + pairs[k][1];
+    for (let i = 0; i < pairs.length; i++) {
+      const pos = pairs[i][0];
+      // Same column twice in one row (dotted-key collision): the last
+      // occurrence wins, matching the dense scatter below.
+      if (i + 1 < pairs.length && pairs[i + 1][0] === pos) continue;
+      line += ",".repeat(prev < 0 ? pos : pos - prev) + pairs[i][1];
       prev = pos;
     }
-    line += prev >= 0
-      ? ",".repeat(width - 1 - prev)
-      : ",".repeat(Math.max(0, width - 1));
-    parts[i + 1] = line;
+    line += ",".repeat(prev < 0 ? width - 1 : width - 1 - prev);
+    parts[r + 1] = line;
   } else {
     cells.fill("");
-    for (let j = 0; j < flat.length; j += 2) {
-      cells[remap[flat[j]]] = flat[j + 1];
+    for (let i = 0; i < flat.length; i += 2) {
+      cells[remap[flat[i]]] = flat[i + 1];
     }
-    parts[i + 1] = cells.join(",");
+    parts[r + 1] = cells.join(",");
   }
 }
 
-mkdirSync(outDir, { recursive: true });
+mkdirSync(outputDir, { recursive: true });
 writeFileSync(
-  join(outDir, name.replace(/\.[^.]*$/, "") + ".out"),
+  join(outputDir, inputName.replace(/\.[^.]*$/, "") + ".out"),
   parts.join("\n") + "\n",
 );
