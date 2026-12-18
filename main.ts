@@ -38,7 +38,11 @@ function walk(obj, prefix, flat) {
       if (value === null) cell = "";
       else if (typeof value === "string") cell = quote(value);
       else if (Array.isArray(value)) cell = quote(JSON.stringify(value));
-      else cell = String(value);
+      // Numbers/booleans stay raw: the final join/concat stringifies
+      // them exactly as JSON.stringify would (no comma/quote/LF/CR
+      // can appear, so quoting is never needed), skipping an
+      // explicit String() conversion per leaf.
+      else cell = value;
       flat.push(idx, cell);
     }
   }
@@ -58,14 +62,37 @@ for (let pos = 0; pos < sorted.length; pos++) {
 
 const parts = new Array(rows.length + 1);
 parts[0] = sorted.map(quote).join(",");
-const cells = new Array(sorted.length);
+const width = sorted.length;
+const cells = new Array(width);
 for (let i = 0; i < rows.length; i++) {
-  cells.fill("");
   const flat = flatRows[i];
-  for (let j = 0; j < flat.length; j += 2) {
-    cells[remap[flat[j]]] = flat[j + 1];
+  if (flat.length * 2 < width) {
+    // Sparse row in a wide table: don't fill/join a width-long
+    // array of mostly empty strings. Sort the present cells by
+    // output position and emit comma runs for the gaps instead.
+    const pairs = new Array(flat.length / 2);
+    for (let j = 0, k = 0; j < flat.length; j += 2, k++) {
+      pairs[k] = [remap[flat[j]], flat[j + 1]];
+    }
+    pairs.sort((a, b) => a[0] - b[0]);
+    let line = "";
+    let prev = -1;
+    for (let k = 0; k < pairs.length; k++) {
+      const pos = pairs[k][0];
+      line += ",".repeat(pos - prev - 1) + (prev >= 0 ? "," : "") + pairs[k][1];
+      prev = pos;
+    }
+    line += prev >= 0
+      ? ",".repeat(width - 1 - prev)
+      : ",".repeat(Math.max(0, width - 1));
+    parts[i + 1] = line;
+  } else {
+    cells.fill("");
+    for (let j = 0; j < flat.length; j += 2) {
+      cells[remap[flat[j]]] = flat[j + 1];
+    }
+    parts[i + 1] = cells.join(",");
   }
-  parts[i + 1] = cells.join(",");
 }
 
 mkdirSync(outDir, { recursive: true });
